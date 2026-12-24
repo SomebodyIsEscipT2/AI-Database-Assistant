@@ -124,7 +124,7 @@ async def get_query_stats():
 @router.post("/schema/analyze", response_model=SchemaAnalysisResponse)
 async def analyze_schema_endpoint(request: SchemaAnalysisRequest):
     """Analyze CREATE TABLE statements for indexing, normalization, and anti-patterns."""
-    tables = parse_create_tables(request.schema_sql)
+    tables = parse_create_tables(request.schema_sql, request.database_type.value)
 
     if not tables:
         raise HTTPException(
