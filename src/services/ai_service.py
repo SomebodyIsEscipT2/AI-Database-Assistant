@@ -90,7 +90,7 @@ async def analyze_sql(
 
     # Static analysis first (free, instant)
     formatted = format_sql(sql_query)
-    issues = detect_issues(sql_query)
+    issues = detect_issues(sql_query, database_type)
     indexes = suggest_indexes(sql_query, database_type)
 
     # AI-powered deep analysis
