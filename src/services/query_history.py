@@ -26,7 +26,9 @@ class QueryRecord:
 
 
 class QueryHistoryStore:
-    """Thread-safe in-memory store for query analysis history.
+    """In-memory store for query analysis history.
+
+    Meant for one event loop: it takes no locks, and records are lost on restart.
 
     In production, swap this for Redis or a proper database.
     The interface stays the same — only the backend changes.
@@ -76,6 +78,12 @@ class QueryHistoryStore:
         # Most recent first
         filtered = list(reversed(filtered))
         return filtered[offset : offset + limit]
+
+    def count(self, database_type: Optional[str] = None) -> int:
+        """Number of records that ``get_history`` can page through."""
+        if not database_type:
+            return len(self._records)
+        return sum(r.database_type == database_type for r in self._records)
 
     def get_stats(self) -> dict:
         """Compute aggregate statistics across all recorded queries."""

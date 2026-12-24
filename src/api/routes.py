@@ -4,6 +4,7 @@ import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from openai import OpenAIError
 
 from src.models.schemas import (
     ChatRequest,
@@ -53,8 +54,10 @@ async def chat(request: ChatRequest):
             session_id=request.session_id,
         )
         return ChatResponse(**result)
-    except ValueError as e:
+    except ai_service.AINotConfiguredError as e:
         raise HTTPException(status_code=503, detail=str(e))
+    except (OpenAIError, ai_service.AIReplyError):  # already logged by the service
+        raise HTTPException(status_code=502, detail="The AI provider did not return a usable answer")
     except Exception as e:
         logger.error(f"Chat endpoint error: {e}")
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -84,8 +87,6 @@ async def analyze_sql(request: SQLAnalysisRequest):
         )
 
         return SQLAnalysisResponse(**result)
-    except ValueError as e:
-        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         logger.error(f"Analysis endpoint error: {e}")
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -106,7 +107,7 @@ async def get_query_history(
     )
     return QueryHistoryResponse(
         records=[QueryHistoryRecord(**r.__dict__) for r in records],
-        total=len(history_store._records),
+        total=history_store.count(database_type),
         limit=limit,
         offset=offset,
     )
