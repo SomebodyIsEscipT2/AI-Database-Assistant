@@ -276,14 +276,26 @@ def _parse_column(table: TableDefinition, sql: str, masked: str) -> None:
             raw_definition=sql.strip(),
         )
     )
+    if table.columns[-1].is_unique:
+        table.unique_constraints.append([name])
     _add_foreign_key(table, [name], sql, masked)
 
 
-def analyze_schema(tables: list[TableDefinition]) -> list[SchemaIssue]:
+_PRIMARY_KEY_EXAMPLES = {
+    "postgresql": "`id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY`",
+    "mysql": "`id BIGINT AUTO_INCREMENT PRIMARY KEY`",
+    "sqlserver": "`id BIGINT IDENTITY(1,1) PRIMARY KEY`",
+    "oracle": "`id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY`",
+}
+_FLOAT_TYPES = {"FLOAT", "FLOAT4", "FLOAT8", "DOUBLE", "REAL", "BINARY_FLOAT", "BINARY_DOUBLE"}
+
+
+def analyze_schema(tables: list[TableDefinition], db_type: str = "generic") -> list[SchemaIssue]:
     """Run all analysis checks across parsed tables.
 
     Args:
         tables: Parsed table definitions from parse_create_tables().
+        db_type: Dialect the advice is for.
 
     Returns:
         List of issues found, sorted by severity.
@@ -291,12 +303,12 @@ def analyze_schema(tables: list[TableDefinition]) -> list[SchemaIssue]:
     issues: list[SchemaIssue] = []
 
     for table in tables:
-        issues.extend(_check_missing_primary_key(table))
-        issues.extend(_check_indexing_opportunities(table))
+        issues.extend(_check_missing_primary_key(table, db_type))
+        issues.extend(_check_indexing_opportunities(table, db_type))
         issues.extend(_check_normalization(table))
-        issues.extend(_check_anti_patterns(table))
-        issues.extend(_check_foreign_key_indexes(table))
-        issues.extend(_check_nullable_booleans(table))
+        issues.extend(_check_anti_patterns(table, db_type))
+        issues.extend(_check_foreign_key_indexes(table, db_type))
+        issues.extend(_check_nullable_booleans(table, db_type))
 
     # Sort: error > warning > info
     severity_order = {"error": 0, "warning": 1, "info": 2}
@@ -305,7 +317,7 @@ def analyze_schema(tables: list[TableDefinition]) -> list[SchemaIssue]:
     return issues
 
 
-def _check_missing_primary_key(table: TableDefinition) -> list[SchemaIssue]:
+def _check_missing_primary_key(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
     """Tables should have a primary key."""
     if not table.primary_key and not any(c.is_primary_key for c in table.columns):
         return [
@@ -314,56 +326,68 @@ def _check_missing_primary_key(table: TableDefinition) -> list[SchemaIssue]:
                 severity="error",
                 category="anti-pattern",
                 message="Table has no primary key defined.",
-                suggestion="Add a primary key column (e.g., `id SERIAL PRIMARY KEY` for PostgreSQL).",
+                suggestion="Add a primary key column (e.g., "
+                + _PRIMARY_KEY_EXAMPLES.get(db_type, "`id SERIAL PRIMARY KEY` for PostgreSQL")
+                + ").",
             )
         ]
     return []
 
 
-def _check_indexing_opportunities(table: TableDefinition) -> list[SchemaIssue]:
+def _has_index_for(table: TableDefinition, columns: list[str]) -> bool:
+    """True if a key or index starts with these columns, in any order.
+
+    An index only helps a lookup through its leading columns: PRIMARY KEY (a, b)
+    does not serve a search on b alone.
+    """
+    wanted = {c.lower() for c in columns}
+    keys = [table.primary_key, *table.unique_constraints, *table.indexes]
+    return any({c.lower() for c in key[: len(wanted)]} == wanted for key in keys)
+
+
+def _create_index(table: TableDefinition, columns: list[str]) -> str:
+    """Build a CREATE INDEX statement that keeps the schema and quoting of the DDL."""
+    name = re.sub(r"\W+", "_", "_".join(["idx", table.name, *columns]))
+    written = ", ".join(table.written_names.get(c.lower(), c) for c in columns)
+    return f"CREATE INDEX {name} ON {table.qualified_name or table.name}({written});"
+
+
+def _check_indexing_opportunities(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
     """Suggest indexes on foreign key columns and commonly filtered columns."""
     issues: list[SchemaIssue] = []
 
-    fk_columns = set()
-    for fk in table.foreign_keys:
-        fk_columns.update(fk["columns"])
+    fk_columns = {c.lower() for fk in table.foreign_keys for c in fk["columns"]}
+    single_fks = dict.fromkeys(fk["columns"][0] for fk in table.foreign_keys if len(fk["columns"]) == 1)
 
-    indexed_columns = set()
-    for idx in table.indexes:
-        indexed_columns.update(idx)
+    leading = {
+        key[0].lower() for key in [table.primary_key, *table.unique_constraints, *table.indexes] if key
+    }
 
-    # Also treat PK and unique columns as indexed
-    indexed_columns.update(table.primary_key)
-    for uq in table.unique_constraints:
-        indexed_columns.update(uq)
-    for col in table.columns:
-        if col.is_primary_key or col.is_unique:
-            indexed_columns.add(col.name)
-
-    for fk_col in fk_columns:
-        if fk_col not in indexed_columns:
+    # InnoDB creates the index for a foreign key by itself; the others do not
+    for fk_col in [] if db_type == "mysql" else single_fks:
+        if fk_col.lower() not in leading:
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="warning",
                     category="indexing",
                     message=f"Foreign key column `{fk_col}` has no index.",
-                    suggestion=f"CREATE INDEX idx_{table.name}_{fk_col} ON {table.name}({fk_col});",
+                    suggestion=_create_index(table, [fk_col]),
                 )
             )
 
     # Columns ending in _id, _at, _date are commonly queried — suggest indexes
     for col in table.columns:
-        if col.name in indexed_columns or col.name in fk_columns:
+        if col.name.lower() in fk_columns or col.name.lower() in leading:
             continue
-        if col.name.endswith(("_id", "_at", "_date")) and col.name not in indexed_columns:
+        if col.name.lower().endswith(("_id", "_at", "_date")):
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="info",
                     category="indexing",
                     message=f"Column `{col.name}` looks like a commonly queried field but has no index.",
-                    suggestion=f"CREATE INDEX idx_{table.name}_{col.name} ON {table.name}({col.name});",
+                    suggestion=_create_index(table, [col.name]),
                 )
             )
 
@@ -408,7 +432,23 @@ def _check_normalization(table: TableDefinition) -> list[SchemaIssue]:
     return issues
 
 
-def _check_anti_patterns(table: TableDefinition) -> list[SchemaIssue]:
+def _name_words(name: str) -> list[str]:
+    """Split order_status, orderStatus or ORDER_STATUS into lowercase words."""
+    return [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)]
+
+
+def _looks_like_enum(name: str) -> bool:
+    return any(w in ("status", "type", "category", "role", "state") for w in _name_words(name))
+
+
+def _looks_like_money(name: str) -> bool:
+    words = _name_words(name)
+    if any(w.endswith(("price", "amount", "cost", "balance", "salary")) for w in words):
+        return True
+    return bool(words) and words[-1].endswith("total")  # total_weight is not money
+
+
+def _check_anti_patterns(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
     """Detect common schema anti-patterns."""
     issues: list[SchemaIssue] = []
 
@@ -416,17 +456,20 @@ def _check_anti_patterns(table: TableDefinition) -> list[SchemaIssue]:
         dtype = col.data_type.upper()
 
         # TEXT/BLOB for status fields — should be ENUM or small VARCHAR
-        if dtype in ("TEXT", "LONGTEXT", "CLOB") and any(
-            keyword in col.name.lower()
-            for keyword in ("status", "type", "category", "role", "state")
-        ):
+        if dtype in ("TEXT", "LONGTEXT", "CLOB") and _looks_like_enum(col.name):
+            if db_type == "postgresql":  # TEXT and VARCHAR are stored the same way there
+                advice = f"Constrain the values of `{col.name}` with a CHECK constraint, an ENUM type or a lookup table."
+            elif db_type in ("sqlserver", "oracle"):  # no ENUM column type to suggest
+                advice = f"Use a short VARCHAR with a CHECK constraint, or a lookup table, for `{col.name}`."
+            else:
+                advice = f"Use VARCHAR(50) or an ENUM type for `{col.name}` — TEXT is wasteful for constrained values."
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="warning",
                     category="anti-pattern",
                     message=f"Column `{col.name}` uses {dtype} for what looks like an enum field.",
-                    suggestion=f"Use VARCHAR(50) or an ENUM type for `{col.name}` — TEXT is wasteful for constrained values.",
+                    suggestion=advice,
                 )
             )
 
@@ -443,10 +486,7 @@ def _check_anti_patterns(table: TableDefinition) -> list[SchemaIssue]:
             )
 
         # FLOAT/DOUBLE for monetary values
-        if dtype in ("FLOAT", "DOUBLE", "REAL") and any(
-            keyword in col.name.lower()
-            for keyword in ("price", "amount", "cost", "balance", "total", "salary")
-        ):
+        if re.split(r"\W", dtype)[0] in _FLOAT_TYPES and _looks_like_money(col.name):
             issues.append(
                 SchemaIssue(
                     table=table.name,
@@ -460,39 +500,44 @@ def _check_anti_patterns(table: TableDefinition) -> list[SchemaIssue]:
     return issues
 
 
-def _check_foreign_key_indexes(table: TableDefinition) -> list[SchemaIssue]:
-    """Warn if foreign keys reference tables that might not have indexes."""
+def _check_foreign_key_indexes(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
+    """Suggest a matching index for composite foreign keys that have none."""
     issues: list[SchemaIssue] = []
 
     for fk in table.foreign_keys:
-        if len(fk["columns"]) > 1:
+        if len(fk["columns"]) > 1 and db_type != "mysql" and not _has_index_for(table, fk["columns"]):
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="info",
                     category="indexing",
                     message=f"Composite foreign key ({', '.join(fk['columns'])}) → {fk['ref_table']} — ensure a matching composite index exists.",
-                    suggestion=f"CREATE INDEX idx_{table.name}_{'_'.join(fk['columns'])} ON {table.name}({', '.join(fk['columns'])});",
+                    suggestion=_create_index(table, fk["columns"]),
                 )
             )
 
     return issues
 
 
-def _check_nullable_booleans(table: TableDefinition) -> list[SchemaIssue]:
+def _check_nullable_booleans(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
     """Boolean columns should typically not be nullable (three-valued logic is confusing)."""
     issues: list[SchemaIssue] = []
 
     for col in table.columns:
         dtype = col.data_type.upper()
-        if dtype in ("BOOLEAN", "BOOL", "TINYINT(1)") and col.nullable:
+        is_boolean = dtype in ("BOOLEAN", "BOOL", "TINYINT(1)") or (dtype == "BIT" and db_type == "sqlserver")
+        if is_boolean and col.nullable:
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="warning",
                     category="anti-pattern",
                     message=f"Boolean column `{col.name}` is nullable — NULL introduces three-valued logic.",
-                    suggestion=f"Add NOT NULL DEFAULT false (or DEFAULT 0) to `{col.name}`.",
+                    suggestion=(
+                        f"Add NOT NULL DEFAULT 0 to `{col.name}`."
+                        if db_type == "sqlserver"
+                        else f"Add NOT NULL DEFAULT false (or DEFAULT 0) to `{col.name}`."
+                    ),
                 )
             )
 

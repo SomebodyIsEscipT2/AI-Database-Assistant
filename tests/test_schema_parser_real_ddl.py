@@ -144,7 +144,8 @@ class TestKeys:
     "CREATE TABLE a(b" + " " * 90000 + ")",
     "CREATE TABLE a(" + "b int," * 16000 + "c int)",
     "CREATE TABLE " + "a." * 49000,
-], ids=range(9))
+    "CREATE TABLE a(" + ",".join(f"c{i}_id int unique references t" for i in range(3000)) + ")",
+], ids=range(10))
 def test_no_pathological_slowdown(sql):
     start = time.perf_counter()
     analyze_schema(parse_create_tables(sql))

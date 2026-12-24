@@ -132,7 +132,7 @@ async def analyze_schema_endpoint(request: SchemaAnalysisRequest):
             detail="No valid CREATE TABLE statements found in the provided SQL.",
         )
 
-    issues = analyze_schema(tables)
+    issues = analyze_schema(tables, request.database_type.value)
     summary = generate_summary(tables, issues)
 
     return SchemaAnalysisResponse(
