@@ -23,7 +23,7 @@ class ChatRequest(BaseModel):
     # Optional execution plan output for explanation
     execution_plan: Optional[str] = Field(None, max_length=50000)
     # Conversation history for multi-turn context
-    session_id: Optional[str] = None
+    session_id: Optional[str] = Field(None, max_length=100)
 
 
 class ChatResponse(BaseModel):

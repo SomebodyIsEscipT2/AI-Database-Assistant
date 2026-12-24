@@ -6,8 +6,17 @@ database connection or AI calls.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
+
+from src.core.sql_text import (
+    mask_sql,
+    matching_parens,
+    scopes,
+    split_statements,
+    split_top_level,
+    unquote,
+)
 
 
 @dataclass
@@ -32,8 +41,10 @@ class TableDefinition:
     primary_key: list[str]
     foreign_keys: list[dict]
     unique_constraints: list[list[str]]
-    indexes: list[str]
+    indexes: list[list[str]]
     raw_sql: str
+    qualified_name: str = ""  # as written, including schema and quotes
+    written_names: dict[str, str] = field(default_factory=dict)  # lowercase column -> as written
 
 
 @dataclass
@@ -47,224 +58,244 @@ class SchemaIssue:
     suggestion: str
 
 
-def parse_create_tables(schema_sql: str) -> list[TableDefinition]:
+_MAX_KEY_LENGTH = 5000  # keeps malformed scripts from being rescanned to the end
+_NAME = r"(?:\w+\s*\.\s*)*#{0,2}\w+"
+_CREATE_TABLE = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:GLOBAL|LOCAL|PRIVATE|TEMP|TEMPORARY|UNLOGGED)\s+){0,2}"
+    rf"TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>{_NAME})\s*\(",
+    re.IGNORECASE,
+)
+_ALTER_TABLE = re.compile(
+    rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?P<name>{_NAME})\s+(?=(?:WITH|ADD)\b)",
+    re.IGNORECASE,
+)
+_ALTER_ADD = re.compile(r"\s*(?:WITH\s+(?:NO)?CHECK\s+)?ADD\s+", re.IGNORECASE)
+_CREATE_INDEX = re.compile(
+    r"\bCREATE\s+(?:UNIQUE\s+)?(?:(?:CLUSTERED|NONCLUSTERED)\s+)?INDEX\s+[^(;]{0,300}?"
+    rf"\bON\s+(?:ONLY\s+)?(?P<name>{_NAME})\s*(?:USING\s+\w+\s*)?\(",
+    re.IGNORECASE,
+)
+_CONSTRAINT_NAME = re.compile(
+    r"\s*CONSTRAINT\s+(?:(?!(?:PRIMARY|FOREIGN|UNIQUE|CHECK)\b)\w+\s+)?", re.IGNORECASE
+)
+_KEY_CONSTRAINT = re.compile(
+    r"\s*(?:(?P<kind>PRIMARY\s+KEY|FOREIGN\s+KEY|UNIQUE)\b[^(]*"
+    r"|(?P<index>INDEX|KEY)\b\s*\w*\s*(?:(?:UNIQUE|CLUSTERED|NONCLUSTERED)\s+|USING\s+\w+\s*)*)\(",
+    re.IGNORECASE,
+)
+_OTHER_CONSTRAINT = re.compile(
+    r"\s*(?:CHECK\s*\(|EXCLUDE\s*(?:\(|USING\b)|PERIOD\s+FOR\b|(?:FULLTEXT|SPATIAL)\s+(?:INDEX|KEY)\b)",
+    re.IGNORECASE,
+)
+_REFERENCES = re.compile(rf"\bREFERENCES\s+(?P<table>{_NAME})\s*(?P<columns>\()?", re.IGNORECASE)
+_COLUMN = re.compile(
+    r"\s*(?P<name>\w+)\s+(?P<type>(?:\w+\s*\.\s*)*\w+(?:\s+(?:PRECISION|VARYING))?(?:\s*\([^)]*\))?)",
+    re.IGNORECASE,
+)
+_KEY_PART = re.compile(r"\s*(\w+)\s*(?:\(\s*\d+\s*\))?\s*(?:\b(?:ASC|DESC)\b.*)?$", re.IGNORECASE | re.DOTALL)
+
+
+def parse_create_tables(schema_sql: str, db_type: str = "generic") -> list[TableDefinition]:
     """Extract and parse all CREATE TABLE statements from raw SQL.
+
+    Keys and indexes added later in the script by ALTER TABLE or CREATE INDEX
+    (the way pg_dump and SSMS write them) are attached to their table.
 
     Args:
         schema_sql: Raw SQL containing one or more CREATE TABLE statements.
+        db_type: Dialect, which decides how quotes and comments are read.
 
     Returns:
         List of parsed table definitions.
     """
     tables: list[TableDefinition] = []
+    statements = split_statements(schema_sql, db_type)
 
-    # Find CREATE TABLE ... ( and then match balanced parentheses
-    header_pattern = re.compile(
-        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
-        r"(?:`?[\w.]+`?\.)?`?([\w]+)`?\s*\(",
-        re.IGNORECASE,
-    )
+    for sql, masked in statements:
+        parens = matching_parens(masked)
+        parsed_up_to = 0
+        for match in _CREATE_TABLE.finditer(masked):
+            opening = match.end() - 1
+            closing = parens.get(opening)
+            if closing is None or match.start() < parsed_up_to:
+                continue
+            parsed_up_to = closing
 
-    for match in header_pattern.finditer(schema_sql):
-        table_name = match.group(1)
-        # Find the matching closing paren by tracking depth
-        start = match.end()  # position right after the opening (
-        body = _extract_balanced_parens(schema_sql, start)
-        if body is None:
-            continue
+            body = masked[opening + 1 : closing]
+            if re.match(r"\s*LIKE\s+\w", body, re.IGNORECASE):
+                continue  # copies another table: nothing here to judge
 
-        raw_sql = schema_sql[match.start() : start + len(body) + 1]  # include closing )
-
-        columns, pk, fks, uniques, indexes = _parse_table_body(body)
-
-        tables.append(
-            TableDefinition(
-                name=table_name,
-                columns=columns,
-                primary_key=pk,
-                foreign_keys=fks,
-                unique_constraints=uniques,
-                indexes=indexes,
-                raw_sql=raw_sql,
+            table = TableDefinition(
+                name=_split_name(sql, masked, match.span("name"))[-1],
+                columns=[],
+                primary_key=[],
+                foreign_keys=[],
+                unique_constraints=[],
+                indexes=[],
+                raw_sql=sql[match.start() : closing + 1],
+                qualified_name=sql[slice(*match.span("name"))],
             )
-        )
+            for part, masked_part in split_top_level(sql[opening + 1 : closing], body):
+                if not _parse_constraint(table, part, masked_part):
+                    _parse_column(table, part, masked_part)
+            tables.append(table)
 
+    by_name: dict[str, list[tuple[list[str], TableDefinition]]] = {}
+    for table in tables:
+        written = table.qualified_name
+        parts = [p.lower() for p in _split_name(written, mask_sql(written), (0, len(written)))]
+        by_name.setdefault(parts[-1], []).append((parts, table))
+
+    for sql, masked in statements:
+        alters = list(_ALTER_TABLE.finditer(masked))
+        ends = [m.start() for m in alters[1:]] + [len(masked)]
+        for match, end in zip(alters, ends):
+            table = _find_table(by_name, _split_name(sql, masked, match.span("name")))
+            if table is None:
+                continue
+            for part, masked_part in split_top_level(sql[match.end() : end], masked[match.end() : end]):
+                add = _ALTER_ADD.match(masked_part)
+                start = add.end() if add else 0
+                _parse_constraint(table, part[start:], masked_part[start:])
+
+        for match in _CREATE_INDEX.finditer(masked):
+            table = _find_table(by_name, _split_name(sql, masked, match.span("name")))
+            if table is not None:
+                table.indexes.append(_key_columns(table, sql, masked, match.end() - 1))
+
+    for table in tables:
+        key = {name.lower() for name in table.primary_key}
+        for col in table.columns:
+            if col.name.lower() in key:
+                col.nullable = False
     return tables
 
 
-def _extract_balanced_parens(text: str, start: int) -> Optional[str]:
-    """Extract content up to the matching closing parenthesis.
-
-    Args:
-        text: Full SQL string.
-        start: Position right after the opening '('.
-
-    Returns:
-        The content between the balanced parens, or None if unbalanced.
-    """
-    depth = 1
-    pos = start
-    while pos < len(text) and depth > 0:
-        if text[pos] == '(':
-            depth += 1
-        elif text[pos] == ')':
-            depth -= 1
-        pos += 1
-    if depth != 0:
-        return None
-    return text[start : pos - 1]  # exclude the closing )
+def _split_name(sql: str, masked: str, span: tuple[int, int]) -> list[str]:
+    """Split a possibly quoted schema.table name into its unquoted parts."""
+    start, end = span
+    dots = [start - 1, *(start + m.start() for m in re.finditer(r"\.", masked[start:end])), end]
+    return [unquote(sql[a + 1 : b]) for a, b in zip(dots, dots[1:])]
 
 
-def _parse_table_body(
-    body: str,
-) -> tuple[list[TableColumn], list[str], list[dict], list[list[str]], list[str]]:
-    """Parse the inner body of a CREATE TABLE statement."""
-    columns: list[TableColumn] = []
-    primary_key: list[str] = []
-    foreign_keys: list[dict] = []
-    unique_constraints: list[list[str]] = []
-    indexes: list[str] = []
-
-    # Split on commas, but respect parentheses depth
-    parts = _split_respecting_parens(body)
-
-    for part in parts:
-        stripped = part.strip()
-        upper = stripped.upper()
-
-        # Table-level PRIMARY KEY
-        if upper.startswith("PRIMARY KEY"):
-            pk_match = re.search(r"\((.+?)\)", stripped)
-            if pk_match:
-                primary_key = [c.strip().strip("`\"'") for c in pk_match.group(1).split(",")]
-            continue
-
-        # FOREIGN KEY
-        if upper.startswith("FOREIGN KEY"):
-            fk_match = re.search(
-                r"FOREIGN\s+KEY\s*\((.+?)\)\s*REFERENCES\s+(\w+)\s*\((.+?)\)",
-                stripped,
-                re.IGNORECASE,
-            )
-            if fk_match:
-                foreign_keys.append({
-                    "columns": [c.strip().strip("`\"'") for c in fk_match.group(1).split(",")],
-                    "ref_table": fk_match.group(2),
-                    "ref_columns": [c.strip().strip("`\"'") for c in fk_match.group(3).split(",")],
-                })
-            continue
-
-        # UNIQUE constraint
-        if upper.startswith("UNIQUE"):
-            uq_match = re.search(r"\((.+?)\)", stripped)
-            if uq_match:
-                unique_constraints.append(
-                    [c.strip().strip("`\"'") for c in uq_match.group(1).split(",")]
-                )
-            continue
-
-        # INDEX / KEY
-        if upper.startswith(("INDEX", "KEY")):
-            idx_match = re.search(r"\((.+?)\)", stripped)
-            if idx_match:
-                indexes.append(idx_match.group(1))
-            continue
-
-        # CONSTRAINT ... (skip other constraints)
-        if upper.startswith("CONSTRAINT"):
-            # Could be a named PK, FK, or UNIQUE
-            if "PRIMARY KEY" in upper:
-                pk_match = re.search(r"PRIMARY\s+KEY\s*\((.+?)\)", stripped, re.IGNORECASE)
-                if pk_match:
-                    primary_key = [c.strip().strip("`\"'") for c in pk_match.group(1).split(",")]
-            elif "FOREIGN KEY" in upper:
-                fk_match = re.search(
-                    r"FOREIGN\s+KEY\s*\((.+?)\)\s*REFERENCES\s+(\w+)\s*\((.+?)\)",
-                    stripped,
-                    re.IGNORECASE,
-                )
-                if fk_match:
-                    foreign_keys.append({
-                        "columns": [c.strip().strip("`\"'") for c in fk_match.group(1).split(",")],
-                        "ref_table": fk_match.group(2),
-                        "ref_columns": [c.strip().strip("`\"'") for c in fk_match.group(3).split(",")],
-                    })
-            elif "UNIQUE" in upper:
-                uq_match = re.search(r"UNIQUE\s*\((.+?)\)", stripped, re.IGNORECASE)
-                if uq_match:
-                    unique_constraints.append(
-                        [c.strip().strip("`\"'") for c in uq_match.group(1).split(",")]
-                    )
-            continue
-
-        # Regular column definition
-        col = _parse_column(stripped, primary_key)
-        if col:
-            columns.append(col)
-
-    return columns, primary_key, foreign_keys, unique_constraints, indexes
+def _find_table(
+    by_name: dict[str, list[tuple[list[str], TableDefinition]]], name: list[str]
+) -> Optional[TableDefinition]:
+    """Find a table by name; a missing schema on either side matches any schema."""
+    wanted = [part.lower() for part in name]
+    for known, table in by_name.get(wanted[-1], []):
+        shared = min(len(known), len(wanted))
+        if known[-shared:] == wanted[-shared:]:
+            return table
+    return None
 
 
-def _parse_column(definition: str, existing_pk: list[str]) -> Optional[TableColumn]:
-    """Parse a single column definition."""
-    # Match: column_name data_type (possibly with parens like VARCHAR(100)) [constraints...]
-    col_match = re.match(
-        r"`?([\w]+)`?\s+(\w+(?:\s*\([^)]*\))?)\s*(.*)",
-        definition.strip(),
-        re.IGNORECASE | re.DOTALL,
+def _key_columns(table: TableDefinition, sql: str, masked: str, opening: int) -> list[str]:
+    """Read the column list that starts at the "(" at offset ``opening``."""
+    limit = opening + _MAX_KEY_LENGTH
+    closing = matching_parens(masked[opening:limit]).get(0)
+    end = min(limit, len(masked)) if closing is None else opening + closing
+    columns = []
+    for part, masked_part in split_top_level(sql[opening + 1 : end], masked[opening + 1 : end]):
+        match = _KEY_PART.match(masked_part)
+        if match:
+            written = part[slice(*match.span(1))]
+            columns.append(unquote(written))
+            table.written_names.setdefault(columns[-1].lower(), written)
+        else:  # an expression such as lower(email)
+            columns.append(part.strip())
+    return columns
+
+
+def _parse_constraint(table: TableDefinition, sql: str, masked: str) -> bool:
+    """Record a table-level key. Returns False if this is a column definition."""
+    named = _CONSTRAINT_NAME.match(masked)
+    if named:
+        sql, masked = sql[named.end() :], masked[named.end() :]
+
+    match = _KEY_CONSTRAINT.match(masked)
+    if not match:
+        return bool(named or _OTHER_CONSTRAINT.match(masked))
+
+    kind = " ".join((match["kind"] or "INDEX").upper().split())
+    if match["index"] and re.match(r"\s*(?:\d|\))", masked[match.end() :]):
+        return False  # a column called "key" or "index", as in: key VARCHAR(50)
+
+    columns = _key_columns(table, sql, masked, match.end() - 1)
+    if kind == "PRIMARY KEY":
+        table.primary_key = columns
+    elif kind == "UNIQUE":
+        table.unique_constraints.append(columns)
+    elif kind == "FOREIGN KEY":
+        _add_foreign_key(table, columns, sql, masked)
+    else:
+        table.indexes.append(columns)
+    return True
+
+
+def _add_foreign_key(table: TableDefinition, columns: list[str], sql: str, masked: str) -> None:
+    match = _REFERENCES.search(masked)
+    if not match:
+        return
+    ref_columns: list[str] = []
+    if match["columns"]:
+        listed = sql[match.end("columns") :].partition(")")[0]
+        ref_columns = [unquote(c) for c in listed.split(",")]
+    table.foreign_keys.append({
+        "columns": columns,
+        "ref_table": _split_name(sql, masked, match.span("table"))[-1],
+        "ref_columns": ref_columns,
+    })
+
+
+def _parse_column(table: TableDefinition, sql: str, masked: str) -> None:
+    """Parse one column definition, with its inline constraints, into the table."""
+    match = _COLUMN.match(masked)
+    if not match:
+        return
+
+    written = sql[slice(*match.span("name"))]
+    name = unquote(written)
+    table.written_names[name.lower()] = written
+    data_type = re.sub(r"[\[\"`](\w+)[\]\"`]", r"\1", sql[slice(*match.span("type"))])
+
+    # Only the column's own clauses: CHECK (x IS NOT NULL) does not make it NOT NULL
+    constraints = scopes(masked[match.end() :])[0].text.upper()
+    is_pk = re.search(r"\bPRIMARY\s+KEY\b", constraints) is not None
+    if is_pk and name not in table.primary_key:
+        table.primary_key.append(name)
+
+    table.columns.append(
+        TableColumn(
+            name=name,
+            data_type=" ".join(data_type.upper().split()),
+            nullable=re.search(r"\bNOT\s+NULL\b", constraints) is None and not is_pk,
+            is_primary_key=is_pk,
+            is_unique=re.search(r"\bUNIQUE\b", constraints) is not None,
+            has_default=re.search(r"\bDEFAULT\b", constraints) is not None,
+            raw_definition=sql.strip(),
+        )
     )
-    if not col_match:
-        return None
-
-    name = col_match.group(1)
-    data_type = col_match.group(2).upper()
-    constraints = col_match.group(3).upper()
-
-    is_pk = "PRIMARY KEY" in constraints
-    if is_pk and name not in existing_pk:
-        existing_pk.append(name)
-
-    return TableColumn(
-        name=name,
-        data_type=data_type,
-        nullable="NOT NULL" not in constraints and not is_pk,
-        is_primary_key=is_pk,
-        is_unique="UNIQUE" in constraints,
-        has_default="DEFAULT" in constraints,
-        raw_definition=definition.strip(),
-    )
+    if table.columns[-1].is_unique:
+        table.unique_constraints.append([name])
+    _add_foreign_key(table, [name], sql, masked)
 
 
-def _split_respecting_parens(text: str) -> list[str]:
-    """Split by comma, but ignore commas inside parentheses."""
-    parts: list[str] = []
-    depth = 0
-    current: list[str] = []
-
-    for char in text:
-        if char == "(":
-            depth += 1
-            current.append(char)
-        elif char == ")":
-            depth -= 1
-            current.append(char)
-        elif char == "," and depth == 0:
-            parts.append("".join(current))
-            current = []
-        else:
-            current.append(char)
-
-    if current:
-        parts.append("".join(current))
-
-    return parts
+_PRIMARY_KEY_EXAMPLES = {
+    "postgresql": "`id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY`",
+    "mysql": "`id BIGINT AUTO_INCREMENT PRIMARY KEY`",
+    "sqlserver": "`id BIGINT IDENTITY(1,1) PRIMARY KEY`",
+    "oracle": "`id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY`",
+}
+_FLOAT_TYPES = {"FLOAT", "FLOAT4", "FLOAT8", "DOUBLE", "REAL", "BINARY_FLOAT", "BINARY_DOUBLE"}
 
 
-def analyze_schema(tables: list[TableDefinition]) -> list[SchemaIssue]:
+def analyze_schema(tables: list[TableDefinition], db_type: str = "generic") -> list[SchemaIssue]:
     """Run all analysis checks across parsed tables.
 
     Args:
         tables: Parsed table definitions from parse_create_tables().
+        db_type: Dialect the advice is for.
 
     Returns:
         List of issues found, sorted by severity.
@@ -272,12 +303,12 @@ def analyze_schema(tables: list[TableDefinition]) -> list[SchemaIssue]:
     issues: list[SchemaIssue] = []
 
     for table in tables:
-        issues.extend(_check_missing_primary_key(table))
-        issues.extend(_check_indexing_opportunities(table))
+        issues.extend(_check_missing_primary_key(table, db_type))
+        issues.extend(_check_indexing_opportunities(table, db_type))
         issues.extend(_check_normalization(table))
-        issues.extend(_check_anti_patterns(table))
-        issues.extend(_check_foreign_key_indexes(table))
-        issues.extend(_check_nullable_booleans(table))
+        issues.extend(_check_anti_patterns(table, db_type))
+        issues.extend(_check_foreign_key_indexes(table, db_type))
+        issues.extend(_check_nullable_booleans(table, db_type))
 
     # Sort: error > warning > info
     severity_order = {"error": 0, "warning": 1, "info": 2}
@@ -286,7 +317,7 @@ def analyze_schema(tables: list[TableDefinition]) -> list[SchemaIssue]:
     return issues
 
 
-def _check_missing_primary_key(table: TableDefinition) -> list[SchemaIssue]:
+def _check_missing_primary_key(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
     """Tables should have a primary key."""
     if not table.primary_key and not any(c.is_primary_key for c in table.columns):
         return [
@@ -295,56 +326,68 @@ def _check_missing_primary_key(table: TableDefinition) -> list[SchemaIssue]:
                 severity="error",
                 category="anti-pattern",
                 message="Table has no primary key defined.",
-                suggestion="Add a primary key column (e.g., `id SERIAL PRIMARY KEY` for PostgreSQL).",
+                suggestion="Add a primary key column (e.g., "
+                + _PRIMARY_KEY_EXAMPLES.get(db_type, "`id SERIAL PRIMARY KEY` for PostgreSQL")
+                + ").",
             )
         ]
     return []
 
 
-def _check_indexing_opportunities(table: TableDefinition) -> list[SchemaIssue]:
+def _has_index_for(table: TableDefinition, columns: list[str]) -> bool:
+    """True if a key or index starts with these columns, in any order.
+
+    An index only helps a lookup through its leading columns: PRIMARY KEY (a, b)
+    does not serve a search on b alone.
+    """
+    wanted = {c.lower() for c in columns}
+    keys = [table.primary_key, *table.unique_constraints, *table.indexes]
+    return any({c.lower() for c in key[: len(wanted)]} == wanted for key in keys)
+
+
+def _create_index(table: TableDefinition, columns: list[str]) -> str:
+    """Build a CREATE INDEX statement that keeps the schema and quoting of the DDL."""
+    name = re.sub(r"\W+", "_", "_".join(["idx", table.name, *columns]))
+    written = ", ".join(table.written_names.get(c.lower(), c) for c in columns)
+    return f"CREATE INDEX {name} ON {table.qualified_name or table.name}({written});"
+
+
+def _check_indexing_opportunities(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
     """Suggest indexes on foreign key columns and commonly filtered columns."""
     issues: list[SchemaIssue] = []
 
-    fk_columns = set()
-    for fk in table.foreign_keys:
-        fk_columns.update(fk["columns"])
+    fk_columns = {c.lower() for fk in table.foreign_keys for c in fk["columns"]}
+    single_fks = dict.fromkeys(fk["columns"][0] for fk in table.foreign_keys if len(fk["columns"]) == 1)
 
-    indexed_columns = set()
-    for idx in table.indexes:
-        indexed_columns.update(c.strip().strip("`\"'") for c in idx.split(","))
+    leading = {
+        key[0].lower() for key in [table.primary_key, *table.unique_constraints, *table.indexes] if key
+    }
 
-    # Also treat PK and unique columns as indexed
-    indexed_columns.update(table.primary_key)
-    for uq in table.unique_constraints:
-        indexed_columns.update(uq)
-    for col in table.columns:
-        if col.is_primary_key or col.is_unique:
-            indexed_columns.add(col.name)
-
-    for fk_col in fk_columns:
-        if fk_col not in indexed_columns:
+    # InnoDB creates the index for a foreign key by itself; the others do not
+    for fk_col in [] if db_type == "mysql" else single_fks:
+        if fk_col.lower() not in leading:
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="warning",
                     category="indexing",
                     message=f"Foreign key column `{fk_col}` has no index.",
-                    suggestion=f"CREATE INDEX idx_{table.name}_{fk_col} ON {table.name}({fk_col});",
+                    suggestion=_create_index(table, [fk_col]),
                 )
             )
 
     # Columns ending in _id, _at, _date are commonly queried — suggest indexes
     for col in table.columns:
-        if col.name in indexed_columns or col.name in fk_columns:
+        if col.name.lower() in fk_columns or col.name.lower() in leading:
             continue
-        if col.name.endswith(("_id", "_at", "_date")) and col.name not in indexed_columns:
+        if col.name.lower().endswith(("_id", "_at", "_date")):
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="info",
                     category="indexing",
                     message=f"Column `{col.name}` looks like a commonly queried field but has no index.",
-                    suggestion=f"CREATE INDEX idx_{table.name}_{col.name} ON {table.name}({col.name});",
+                    suggestion=_create_index(table, [col.name]),
                 )
             )
 
@@ -389,7 +432,23 @@ def _check_normalization(table: TableDefinition) -> list[SchemaIssue]:
     return issues
 
 
-def _check_anti_patterns(table: TableDefinition) -> list[SchemaIssue]:
+def _name_words(name: str) -> list[str]:
+    """Split order_status, orderStatus or ORDER_STATUS into lowercase words."""
+    return [w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)]
+
+
+def _looks_like_enum(name: str) -> bool:
+    return any(w in ("status", "type", "category", "role", "state") for w in _name_words(name))
+
+
+def _looks_like_money(name: str) -> bool:
+    words = _name_words(name)
+    if any(w.endswith(("price", "amount", "cost", "balance", "salary")) for w in words):
+        return True
+    return bool(words) and words[-1].endswith("total")  # total_weight is not money
+
+
+def _check_anti_patterns(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
     """Detect common schema anti-patterns."""
     issues: list[SchemaIssue] = []
 
@@ -397,17 +456,20 @@ def _check_anti_patterns(table: TableDefinition) -> list[SchemaIssue]:
         dtype = col.data_type.upper()
 
         # TEXT/BLOB for status fields — should be ENUM or small VARCHAR
-        if dtype in ("TEXT", "LONGTEXT", "CLOB") and any(
-            keyword in col.name.lower()
-            for keyword in ("status", "type", "category", "role", "state")
-        ):
+        if dtype in ("TEXT", "LONGTEXT", "CLOB") and _looks_like_enum(col.name):
+            if db_type == "postgresql":  # TEXT and VARCHAR are stored the same way there
+                advice = f"Constrain the values of `{col.name}` with a CHECK constraint, an ENUM type or a lookup table."
+            elif db_type in ("sqlserver", "oracle"):  # no ENUM column type to suggest
+                advice = f"Use a short VARCHAR with a CHECK constraint, or a lookup table, for `{col.name}`."
+            else:
+                advice = f"Use VARCHAR(50) or an ENUM type for `{col.name}` — TEXT is wasteful for constrained values."
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="warning",
                     category="anti-pattern",
                     message=f"Column `{col.name}` uses {dtype} for what looks like an enum field.",
-                    suggestion=f"Use VARCHAR(50) or an ENUM type for `{col.name}` — TEXT is wasteful for constrained values.",
+                    suggestion=advice,
                 )
             )
 
@@ -424,10 +486,7 @@ def _check_anti_patterns(table: TableDefinition) -> list[SchemaIssue]:
             )
 
         # FLOAT/DOUBLE for monetary values
-        if dtype in ("FLOAT", "DOUBLE", "REAL") and any(
-            keyword in col.name.lower()
-            for keyword in ("price", "amount", "cost", "balance", "total", "salary")
-        ):
+        if re.split(r"\W", dtype)[0] in _FLOAT_TYPES and _looks_like_money(col.name):
             issues.append(
                 SchemaIssue(
                     table=table.name,
@@ -441,39 +500,44 @@ def _check_anti_patterns(table: TableDefinition) -> list[SchemaIssue]:
     return issues
 
 
-def _check_foreign_key_indexes(table: TableDefinition) -> list[SchemaIssue]:
-    """Warn if foreign keys reference tables that might not have indexes."""
+def _check_foreign_key_indexes(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
+    """Suggest a matching index for composite foreign keys that have none."""
     issues: list[SchemaIssue] = []
 
     for fk in table.foreign_keys:
-        if len(fk["columns"]) > 1:
+        if len(fk["columns"]) > 1 and db_type != "mysql" and not _has_index_for(table, fk["columns"]):
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="info",
                     category="indexing",
                     message=f"Composite foreign key ({', '.join(fk['columns'])}) → {fk['ref_table']} — ensure a matching composite index exists.",
-                    suggestion=f"CREATE INDEX idx_{table.name}_{'_'.join(fk['columns'])} ON {table.name}({', '.join(fk['columns'])});",
+                    suggestion=_create_index(table, fk["columns"]),
                 )
             )
 
     return issues
 
 
-def _check_nullable_booleans(table: TableDefinition) -> list[SchemaIssue]:
+def _check_nullable_booleans(table: TableDefinition, db_type: str) -> list[SchemaIssue]:
     """Boolean columns should typically not be nullable (three-valued logic is confusing)."""
     issues: list[SchemaIssue] = []
 
     for col in table.columns:
         dtype = col.data_type.upper()
-        if dtype in ("BOOLEAN", "BOOL", "TINYINT(1)") and col.nullable:
+        is_boolean = dtype in ("BOOLEAN", "BOOL", "TINYINT(1)") or (dtype == "BIT" and db_type == "sqlserver")
+        if is_boolean and col.nullable:
             issues.append(
                 SchemaIssue(
                     table=table.name,
                     severity="warning",
                     category="anti-pattern",
                     message=f"Boolean column `{col.name}` is nullable — NULL introduces three-valued logic.",
-                    suggestion=f"Add NOT NULL DEFAULT false (or DEFAULT 0) to `{col.name}`.",
+                    suggestion=(
+                        f"Add NOT NULL DEFAULT 0 to `{col.name}`."
+                        if db_type == "sqlserver"
+                        else f"Add NOT NULL DEFAULT false (or DEFAULT 0) to `{col.name}`."
+                    ),
                 )
             )
 

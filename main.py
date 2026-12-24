@@ -25,11 +25,11 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-# CORS — lock this down in production
+# There is no authentication, so by default no other website may read responses
+# (/history returns every analyzed query). Allow front ends with CORS_ORIGINS.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=settings.cors_origin_list,
     allow_methods=["*"],
     allow_headers=["*"],
 )

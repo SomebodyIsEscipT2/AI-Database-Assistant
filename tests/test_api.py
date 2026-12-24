@@ -2,6 +2,7 @@
 
 import pytest
 from fastapi.testclient import TestClient
+from config.settings import Settings
 from main import app
 
 
@@ -52,3 +53,13 @@ class TestAnalyzeEndpoint:
             "database_type": "postgresql",
         })
         assert response.status_code in (200, 503)
+
+
+class TestCors:
+    def test_other_websites_cannot_read_responses_by_default(self):
+        response = client.get("/api/v1/history", headers={"Origin": "https://evil.example"})
+        assert "access-control-allow-origin" not in response.headers
+
+    def test_origins_are_read_from_the_setting(self):
+        settings = Settings(cors_origins="http://localhost:3000/, https://app.example", _env_file=None)
+        assert settings.cors_origin_list == ["http://localhost:3000", "https://app.example"]

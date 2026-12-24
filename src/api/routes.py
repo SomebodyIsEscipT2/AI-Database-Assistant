@@ -4,6 +4,7 @@ import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from openai import OpenAIError
 
 from src.models.schemas import (
     ChatRequest,
@@ -53,8 +54,10 @@ async def chat(request: ChatRequest):
             session_id=request.session_id,
         )
         return ChatResponse(**result)
-    except ValueError as e:
+    except ai_service.AINotConfiguredError as e:
         raise HTTPException(status_code=503, detail=str(e))
+    except (OpenAIError, ai_service.AIReplyError):  # already logged by the service
+        raise HTTPException(status_code=502, detail="The AI provider did not return a usable answer")
     except Exception as e:
         logger.error(f"Chat endpoint error: {e}")
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -84,8 +87,6 @@ async def analyze_sql(request: SQLAnalysisRequest):
         )
 
         return SQLAnalysisResponse(**result)
-    except ValueError as e:
-        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         logger.error(f"Analysis endpoint error: {e}")
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -106,7 +107,7 @@ async def get_query_history(
     )
     return QueryHistoryResponse(
         records=[QueryHistoryRecord(**r.__dict__) for r in records],
-        total=len(history_store._records),
+        total=history_store.count(database_type),
         limit=limit,
         offset=offset,
     )
@@ -124,7 +125,7 @@ async def get_query_stats():
 @router.post("/schema/analyze", response_model=SchemaAnalysisResponse)
 async def analyze_schema_endpoint(request: SchemaAnalysisRequest):
     """Analyze CREATE TABLE statements for indexing, normalization, and anti-patterns."""
-    tables = parse_create_tables(request.schema_sql)
+    tables = parse_create_tables(request.schema_sql, request.database_type.value)
 
     if not tables:
         raise HTTPException(
@@ -132,7 +133,7 @@ async def analyze_schema_endpoint(request: SchemaAnalysisRequest):
             detail="No valid CREATE TABLE statements found in the provided SQL.",
         )
 
-    issues = analyze_schema(tables)
+    issues = analyze_schema(tables, request.database_type.value)
     summary = generate_summary(tables, issues)
 
     return SchemaAnalysisResponse(
@@ -157,7 +158,9 @@ async def analyze_schema_endpoint(request: SchemaAnalysisRequest):
 @router.post("/compare", response_model=QueryComparisonResponse)
 async def compare_queries_endpoint(request: QueryComparisonRequest):
     """Compare original and optimized queries — token counts, issues diff, structural changes."""
-    result = compare_queries(request.original_query, request.optimized_query)
+    result = compare_queries(
+        request.original_query, request.optimized_query, request.database_type.value
+    )
     # Convert structural_changes dict to QueryDiff model
     result["structural_changes"] = QueryDiff(**result["structural_changes"])
     return QueryComparisonResponse(**result)

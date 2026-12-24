@@ -6,7 +6,7 @@ Thanks for your interest in contributing! This guide will help you get started.
 
 ```bash
 # Clone the repo
-git clone https://github.com/escipionpedroza147-commits/AI-Database-Assistant.git
+git clone https://github.com/SomebodyIsEscipT2/AI-Database-Assistant.git
 cd AI-Database-Assistant
 
 # Create virtual environment
@@ -111,4 +111,4 @@ ci: add Python 3.12 to test matrix
 
 ## Need Help?
 
-Open an issue or reach out to [@escipionpedroza147-commits](https://github.com/escipionpedroza147-commits).
+Open an issue or reach out to [@SomebodyIsEscipT2](https://github.com/SomebodyIsEscipT2).
