@@ -8,6 +8,7 @@ import re
 from typing import Optional
 
 from src.core.sql_analyzer import format_sql, detect_issues
+from src.core.sql_text import mask_sql, scopes, split_statements
 
 
 def count_tokens(sql: str) -> int:
@@ -28,43 +29,43 @@ def count_tokens(sql: str) -> int:
     return len(tokens)
 
 
-def extract_clauses(sql: str) -> dict[str, Optional[str]]:
-    """Extract major SQL clauses from a query.
+_CLAUSE = re.compile(
+    r"\b(SELECT|FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|OFFSET|FETCH|UNION(?:\s+ALL)?|EXCEPT|INTERSECT"
+    r"|WITH|RETURNING|SET|VALUES|UPDATE|DELETE|INSERT\s+INTO"
+    r"|(?:NATURAL\s+)?(?:(?:INNER|CROSS|(?:LEFT|RIGHT|FULL)(?:\s+OUTER)?)\s+)?JOIN)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_clauses(sql: str, db_type: str = "generic") -> dict[str, Optional[str]]:
+    """Extract the clauses of the outer query.
+
+    Subqueries stay part of the clause they are in. A clause that occurs more
+    than once, such as JOIN, has its contents joined with "; ".
 
     Args:
         sql: Raw SQL string.
+        db_type: Dialect, which decides how quotes and comments are read.
 
     Returns:
-        Dict mapping clause names to their content, or None if absent.
+        Dict mapping clause names to their content, or None if empty.
     """
-    upper = sql.upper()
     clauses: dict[str, Optional[str]] = {}
-
-    clause_keywords = [
-        "SELECT", "FROM", "WHERE", "JOIN", "INNER JOIN", "LEFT JOIN",
-        "RIGHT JOIN", "FULL JOIN", "CROSS JOIN", "GROUP BY", "HAVING",
-        "ORDER BY", "LIMIT", "OFFSET", "UNION", "WITH",
-    ]
-
-    # Find positions of each clause keyword
-    positions: list[tuple[int, str]] = []
-    for keyword in clause_keywords:
-        idx = upper.find(keyword)
-        if idx != -1:
-            positions.append((idx, keyword))
-
-    positions.sort(key=lambda x: x[0])
-
-    for i, (pos, keyword) in enumerate(positions):
-        end = positions[i + 1][0] if i + 1 < len(positions) else len(sql)
-        content = sql[pos + len(keyword) : end].strip().rstrip(",;")
-        clauses[keyword] = content if content else None
-
+    for original, masked in split_statements(sql, db_type):
+        outer = scopes(masked)[0]
+        code = mask_sql(original, db_type, comments_only=True)
+        found = list(_CLAUSE.finditer(outer.text))
+        ends = [outer.offsets[m.start()] for m in found[1:]] + [len(code)]
+        for match, end in zip(found, ends):
+            name = " ".join(match[1].upper().split()).replace(" OUTER", "")
+            start = outer.offsets[match.end() - 1] + 1
+            content = " ".join(code[start:end].split()).rstrip(",;")
+            clauses[name] = "; ".join(filter(None, [clauses.get(name), content])) or None
     return clauses
 
 
 def compute_structural_diff(
-    original: str, optimized: str
+    original: str, optimized: str, db_type: str = "generic"
 ) -> dict[str, list[str]]:
     """Compare the structural clauses of two queries.
 
@@ -75,8 +76,8 @@ def compute_structural_diff(
     Returns:
         Dict with 'added', 'removed', and 'modified' clause lists.
     """
-    orig_clauses = extract_clauses(original)
-    opt_clauses = extract_clauses(optimized)
+    orig_clauses = extract_clauses(original, db_type)
+    opt_clauses = extract_clauses(optimized, db_type)
 
     all_keys = set(orig_clauses.keys()) | set(opt_clauses.keys())
 
@@ -85,14 +86,11 @@ def compute_structural_diff(
     modified: list[str] = []
 
     for key in sorted(all_keys):
-        orig_val = orig_clauses.get(key)
-        opt_val = opt_clauses.get(key)
-
-        if orig_val is None and opt_val is not None:
+        if key not in orig_clauses:
             added.append(f"{key} clause added")
-        elif orig_val is not None and opt_val is None:
+        elif key not in opt_clauses:
             removed.append(f"{key} clause removed")
-        elif orig_val != opt_val:
+        elif orig_clauses[key] != opt_clauses[key]:
             modified.append(f"{key} clause modified")
 
     return {"added": added, "removed": removed, "modified": modified}
@@ -139,12 +137,13 @@ def estimate_improvement(
     return "; ".join(parts) + "."
 
 
-def compare_queries(original: str, optimized: str) -> dict:
+def compare_queries(original: str, optimized: str, db_type: str = "generic") -> dict:
     """Full comparison of original vs optimized query.
 
     Args:
         original: The original SQL query.
         optimized: The optimized SQL query.
+        db_type: Dialect of both queries.
 
     Returns:
         Complete comparison result dict matching QueryComparisonResponse.
@@ -162,14 +161,14 @@ def compare_queries(original: str, optimized: str) -> dict:
     else:
         token_reduction_pct = 0.0
 
-    original_issues = detect_issues(original)
-    optimized_issues = detect_issues(optimized)
+    original_issues = detect_issues(original, db_type)
+    optimized_issues = detect_issues(optimized, db_type)
 
     issues_resolved = [i for i in original_issues if i not in optimized_issues]
     issues_remaining = [i for i in original_issues if i in optimized_issues]
     new_issues = [i for i in optimized_issues if i not in original_issues]
 
-    structural = compute_structural_diff(original, optimized)
+    structural = compute_structural_diff(original, optimized, db_type)
     improvement = estimate_improvement(
         original_issues, optimized_issues, token_reduction_pct
     )

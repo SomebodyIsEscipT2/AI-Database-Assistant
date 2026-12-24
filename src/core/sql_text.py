@@ -14,11 +14,12 @@ _BATCH_SEPARATOR = re.compile(r";|^[ \t]*GO[ \t]*$", re.IGNORECASE | re.MULTILIN
 _CLOSERS = {"'": "'", '"': '"', "`": "`", "[": "]"}
 
 
-def mask_sql(sql: str, db_type: str = "generic") -> str:
+def mask_sql(sql: str, db_type: str = "generic", comments_only: bool = False) -> str:
     """Blank out comments, literals and quoted identifiers, keeping every offset.
 
     Comments become spaces, string literals keep their quotes around spaces, and
-    quoted identifiers become a run of underscores, so they still read as one name.
+    quoted identifiers become a run of underscores, so they still read as one name. With ``comments_only`` literals
+    and quoted identifiers are kept.
     """
     out: list[str] = []
     pos = 0
@@ -59,7 +60,9 @@ def mask_sql(sql: str, db_type: str = "generic") -> str:
             continue
 
         length = end - start
-        if token == "'" or token.startswith("$"):
+        if comments_only and (token in _CLOSERS or token.startswith("$")):
+            out.append(sql[start:end])
+        elif token == "'" or token.startswith("$"):
             out.append("'" + " " * (length - 2) + "'")
         elif token in _CLOSERS:
             out.append("_" * length)

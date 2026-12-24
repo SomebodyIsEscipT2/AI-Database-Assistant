@@ -157,7 +157,9 @@ async def analyze_schema_endpoint(request: SchemaAnalysisRequest):
 @router.post("/compare", response_model=QueryComparisonResponse)
 async def compare_queries_endpoint(request: QueryComparisonRequest):
     """Compare original and optimized queries — token counts, issues diff, structural changes."""
-    result = compare_queries(request.original_query, request.optimized_query)
+    result = compare_queries(
+        request.original_query, request.optimized_query, request.database_type.value
+    )
     # Convert structural_changes dict to QueryDiff model
     result["structural_changes"] = QueryDiff(**result["structural_changes"])
     return QueryComparisonResponse(**result)
